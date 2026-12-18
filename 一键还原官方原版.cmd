@@ -13,11 +13,11 @@ echo [ERROR] Python 3.8+ not found. Please install Python 3 from https://www.pyt
 goto done
 
 :run_py
-py -3 "%~dp0patch_antigravity_i18n.py" uninstall
+py -3 "%~dp0patch_antigravity_i18n.py" uninstall --lang zh
 goto done
 
 :run_python
-python "%~dp0patch_antigravity_i18n.py" uninstall
+python "%~dp0patch_antigravity_i18n.py" uninstall --lang zh
 goto done
 
 :done

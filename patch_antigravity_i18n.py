@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import io
 import json
+import locale
 import os
 import re
 import shutil
@@ -40,6 +41,26 @@ PATCH_MARKER_MAIN = "__agyLanguageSettingRow"
 PATCH_MARKER_NATIVE = "AGY_I18N_MAIN_PATCH"
 ASAR_BLOCK_SIZE = 4 * 1024 * 1024  # 4 MiB, matching Electron asar spec
 MAX_KEPT_BACKUPS = 3
+UI_LANG = "en"
+
+
+def _detect_default_cli_lang() -> str:
+    try:
+        if os.name == "nt":
+            import ctypes
+            lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            # Primary language ID 0x04 = Chinese
+            if (lang_id & 0x3FF) == 0x04:
+                return "zh"
+            return "en"
+        loc = (locale.getlocale()[0] or "").lower()
+        return "zh" if loc.startswith("zh") else "en"
+    except Exception:
+        return "en"
+
+
+def _t(en: str, zh: str) -> str:
+    return zh if UI_LANG == "zh" else en
 
 
 class AlreadyOfficiallyEnabled(Exception):
@@ -874,10 +895,16 @@ def atomic_replace_asar(asar_path: Path, content_bytes: Optional[bytes] = None, 
         except OSError:
             pass
         raise RuntimeError(
-            f"无权写入 {asar_path}。\n"
-            f"可能原因：\n"
-            f"  1. Antigravity 仍在后台运行并占用文件（请检查右下角系统托盘并彻底退出）；\n"
-            f"  2. 客户端安装在 Program Files 等受保护目录，需要右键点击 .cmd 脚本选择「以管理员身份运行」。"
+            _t(
+                f"Permission denied writing to {asar_path}.\n"
+                f"Possible causes:\n"
+                f"  1. Antigravity is still running in the background (check the system tray and quit completely);\n"
+                f"  2. Antigravity is installed in a protected folder like Program Files — right-click the .cmd script and select 'Run as administrator'.",
+                f"无权写入 {asar_path}。\n"
+                f"可能原因：\n"
+                f"  1. Antigravity 仍在后台运行并占用文件（请检查右下角系统托盘并彻底退出）；\n"
+                f"  2. 客户端安装在 Program Files 等受保护目录，需要右键点击 .cmd 脚本选择「以管理员身份运行」。",
+            )
         ) from exc
 
 
@@ -890,32 +917,32 @@ def cmd_install(args: argparse.Namespace) -> int:
     ls_path = install_dir / "resources" / "bin" / "language_server.exe"
 
     print("============================================================")
-    print("  Antigravity 官方多语言启用工具（透明开源版）")
+    print(_t("  Antigravity Desktop Official i18n Enabler (Windows)", "  Antigravity 官方多语言启用工具（透明开源版）"))
     print("============================================================")
-    print(f"安装目录: {install_dir}")
-    print(f"工作目录: {work_dir}")
+    print(f"{_t('Install dir', '安装目录')}: {install_dir}")
+    print(f"{_t('Work dir   ', '工作目录')}: {work_dir}")
     if dry_run:
-        print("运行模式: DRY-RUN（仅生成到测试目录，不修改官方安装目录）")
+        print(_t("Mode       : DRY-RUN (writes test artifacts only; installation untouched)", "运行模式: DRY-RUN（仅生成到测试目录，不修改官方安装目录）"))
 
     for req in (asar_path, ls_path):
         if not req.exists():
-            print(f"[错误] 找不到文件: {req}")
-            print("       如果安装在自定义路径，可通过 --install-dir <路径> 手动指定。")
+            print(_t(f"[ERROR] File not found: {req}", f"[错误] 找不到文件: {req}"))
+            print(_t("        Use --install-dir <path> if Antigravity is installed in a custom directory.", "       如果安装在自定义路径，可通过 --install-dir <路径> 手动指定。"))
             return 1
 
     cur_header, cur_blob, _ = read_asar(asar_path)
     app_version = read_app_version_from_asar(cur_header, cur_blob, install_dir)
-    print(f"客户端版本: {app_version}（来自 app.asar/package.json）")
+    print(_t(f"App version: {app_version} (from app.asar/package.json)", f"客户端版本: {app_version}（来自 app.asar/package.json）"))
 
     if not dry_run and not args.force:
         running = check_antigravity_running()
         if running:
-            print(f"\n[提示] 检测到以下进程正在运行: {', '.join(running)}")
-            print("请先完全退出 Antigravity（包括右下角系统托盘图标），然后再运行本脚本。")
+            print(_t(f"\n[NOTICE] Running Antigravity process(es) detected: {', '.join(running)}", f"\n[提示] 检测到以下进程正在运行: {', '.join(running)}"))
+            print(_t("Please completely quit Antigravity (including the system tray icon) and run this script again.", "请先完全退出 Antigravity（包括右下角系统托盘图标），然后再运行本脚本。"))
             return 2
 
     # Step 1: Extract official embedded web UI ZIP into an isolated staging directory first
-    print("\n[1/4] 从官方 language_server.exe 提取内置 Web UI 资源包...")
+    print(_t("\n[1/4] Extracting built-in Web UI bundle from language_server.exe...", "\n[1/4] 从官方 language_server.exe 提取内置 Web UI 资源包..."))
     zip_bytes = extract_embedded_web_zip(ls_path)
     web_root = work_dir / "web"
     web_dir = web_root / app_version
@@ -929,40 +956,54 @@ def cmd_install(args: argparse.Namespace) -> int:
             safe_extract_zip(zf, staging_dir)
             zh_entries = len(json.loads(zf.read("i18n/zh-CN.json").decode("utf-8")))
             i18n_count = sum(1 for n in zf.namelist() if n.startswith("i18n/") and n.endswith(".json"))
-            print(f"      已提取 {len(zf.namelist())} 个文件（内置 {i18n_count} 个语言包，zh-CN 共 {zh_entries} 条文案）")
+            print(
+                _t(
+                    f"      Extracted {len(zf.namelist())} files ({i18n_count} built-in language packs, {zh_entries} strings in zh-CN)",
+                    f"      已提取 {len(zf.namelist())} 个文件（内置 {i18n_count} 个语言包，zh-CN 共 {zh_entries} 条文案）",
+                )
+            )
 
         # Step 2: Patch extracted web main.js inside staging directory (does not touch live web/ yet)
-        print("[2/4] 修改提取出的前端 main.js（解锁官方多语言开关）...")
+        print(_t("[2/4] Patching extracted main.js (unlocking official i18n flag)...", "[2/4] 修改提取出的前端 main.js（解锁官方多语言开关）..."))
         staging_main_js = staging_dir / "main.js"
         orig_main_js = staging_main_js.read_text(encoding="utf-8")
         try:
             patched_main_js, info = patch_web_main_js(orig_main_js)
-        except AlreadyOfficiallyEnabled as notice:
-            print(f"\n[好消息] {notice}")
-            print("无需修改客户端文件，直接打开官方原版 Antigravity 即可使用！")
+        except AlreadyOfficiallyEnabled:
+            print(
+                _t(
+                    "\n[GOOD NEWS] This version no longer restricts i18n behind enable-i18n.",
+                    "\n[好消息] 当前版本的前端代码中已无 enable-i18n 开关限制，官方可能已默认开放多语言。",
+                )
+            )
+            print(_t("No patch needed — launch the stock official Antigravity client directly!", "无需修改客户端文件，直接打开官方原版 Antigravity 即可使用！"))
             return 0
         staging_main_js.write_text(patched_main_js, encoding="utf-8")
         if info.get("mode") == "native-2.42+":
             print(
-                f"      检测到官方内置语言设置界面（2.42+ 原生模式）！"
-                f"仅解锁开关: gate={info['i18n_fn']}, runtimeGating={info['runtime_gating']}"
+                _t(
+                    f"      Detected native built-in Language Settings UI (2.42+ mode). Unlocked: gate={info['i18n_fn']}, runtimeGating={info['runtime_gating']}",
+                    f"      检测到官方内置语言设置界面（2.42+ 原生模式）！仅解锁开关: gate={info['i18n_fn']}, runtimeGating={info['runtime_gating']}",
+                )
             )
         else:
             print(
-                f"      兼容模式（2.41.x 注入设置项）: i18n={info['i18n_fn']}, row={info['row_component']}, "
-                f"select={info['select_component']}, react={info['react_ns']}"
+                _t(
+                    f"      Legacy mode (<=2.41.x UI injection): i18n={info['i18n_fn']}, row={info['row_component']}, select={info['select_component']}, react={info['react_ns']}",
+                    f"      兼容模式（2.41.x 注入设置项）: i18n={info['i18n_fn']}, row={info['row_component']}, select={info['select_component']}, react={info['react_ns']}",
+                )
             )
         node_bin = shutil.which("node")
         if node_bin:
             chk = subprocess.run([node_bin, "--check", str(staging_main_js)], capture_output=True, text=True)
             if chk.returncode != 0:
-                raise RuntimeError(f"修改后的 main.js 语法校验失败，已中止安装:\n{chk.stderr}")
-            print("      语法校验: main.js 通过 node --check")
+                raise RuntimeError(_t(f"Syntax check failed for patched main.js; aborted:\n{chk.stderr}", f"修改后的 main.js 语法校验失败，已中止安装:\n{chk.stderr}"))
+            print(_t("      Syntax check: main.js passed node --check", "      语法校验: main.js 通过 node --check"))
         else:
-            print("      语法校验: 未检测到 Node.js，跳过额外语法检查（不影响安装）")
+            print(_t("      Syntax check: Node.js not found, skipping extra check (safe to continue)", "      语法校验: 未检测到 Node.js，跳过额外语法检查（不影响安装）"))
 
         # Step 3: Resolve clean original app.asar (backup or current)
-        print("[3/4] 准备干净的 app.asar 备份并修改 dist/languageServer.js...")
+        print(_t("[3/4] Preparing clean app.asar backup and patching dist/languageServer.js...", "[3/4] 准备干净的 app.asar 备份并修改 dist/languageServer.js..."))
         backup_dir = work_dir / "backup"
         backup_dir.mkdir(parents=True, exist_ok=True)
         backup_asar = backup_dir / f"app.asar.{app_version}.orig"
@@ -974,16 +1015,16 @@ def cmd_install(args: argparse.Namespace) -> int:
         if PATCH_MARKER_LS in cur_ls_js:
             found_backup = find_clean_backup(backup_dir, app_version)
             if not found_backup:
-                print(f"[错误] 当前 app.asar 已被打过补丁，但找不到原版备份: {backup_asar}")
+                print(_t(f"[ERROR] app.asar is already patched, but original backup not found: {backup_asar}", f"[错误] 当前 app.asar 已被打过补丁，但找不到原版备份: {backup_asar}"))
                 return 1
             if found_backup != backup_asar and not dry_run:
                 shutil.copy2(found_backup, backup_asar)
                 record_backup_meta(meta_path, app_version, install_dir, backup_asar, sha256_file(backup_asar))
                 prune_old_backups(backup_dir, backup_asar, meta_path)
-                print(f"      已自动迁移原版备份: {found_backup.name} -> {backup_asar.name}")
+                print(_t(f"      Migrated original backup: {found_backup.name} -> {backup_asar.name}", f"      已自动迁移原版备份: {found_backup.name} -> {backup_asar.name}"))
                 base_asar_path = backup_asar
             else:
-                print(f"      检测到当前版本已打过补丁，将基于原版备份重新生成: {found_backup.name}")
+                print(_t(f"      Already patched; rebuilding cleanly from original backup: {found_backup.name}", f"      检测到当前版本已打过补丁，将基于原版备份重新生成: {found_backup.name}"))
                 base_asar_path = found_backup
         else:
             need_save_new_backup = not dry_run
@@ -998,14 +1039,14 @@ def cmd_install(args: argparse.Namespace) -> int:
                 tmp_ls.write_text(patched_ls_js, encoding="utf-8")
                 chk2 = subprocess.run([node_bin, "--check", str(tmp_ls)], capture_output=True, text=True)
                 if chk2.returncode != 0:
-                    raise RuntimeError(f"修改后的 languageServer.js 语法校验失败，已中止安装:\n{chk2.stderr}")
-                print("      语法校验: languageServer.js 通过 node --check")
+                    raise RuntimeError(_t(f"Syntax check failed for languageServer.js; aborted:\n{chk2.stderr}", f"修改后的 languageServer.js 语法校验失败，已中止安装:\n{chk2.stderr}"))
+                print(_t("      Syntax check: languageServer.js passed node --check", "      语法校验: languageServer.js 通过 node --check"))
             finally:
                 if tmp_ls.exists():
                     tmp_ls.unlink()
 
         # Step 4: Repack app.asar cleanly, then promote staging -> web/<version>
-        print("[4/4] 重新打包 app.asar（其余文件逐字节保留，自动重算 SHA256 integrity）...")
+        print(_t("[4/4] Repacking app.asar (keeping all other files bit-identical, updating SHA256)...", "[4/4] 重新打包 app.asar（其余文件逐字节保留，自动重算 SHA256 integrity）..."))
         new_asar_bytes, packed_count = repack_asar_with_replacements(
             base_header,
             base_blob,
@@ -1023,34 +1064,44 @@ def cmd_install(args: argparse.Namespace) -> int:
             test_ls_out = work_dir / "languageServer.patched.test.js"
             test_asar_out.write_bytes(new_asar_bytes)
             test_ls_out.write_text(patched_ls_js, encoding="utf-8")
-            print(f"      DRY-RUN 完成！打包文件数: {packed_count}")
-            print(f"      测试产物: {test_asar_out}")
-            print(f"      测试前端: {web_dir / 'main.js'}")
-            print(f"      测试 LS : {test_ls_out}")
+            print(_t(f"      DRY-RUN complete! Packed files: {packed_count}", f"      DRY-RUN 完成！打包文件数: {packed_count}"))
+            print(f"      ASAR   : {test_asar_out}")
+            print(f"      Web UI : {web_dir / 'main.js'}")
+            print(f"      LS JS  : {test_ls_out}")
             return 0
 
         if need_save_new_backup:
             shutil.copy2(asar_path, backup_asar)
             record_backup_meta(meta_path, app_version, install_dir, backup_asar, sha256_file(asar_path))
             prune_old_backups(backup_dir, backup_asar, meta_path)
-            print(f"      已保存官方原版备份: {backup_asar}")
+            print(_t(f"      Saved original backup: {backup_asar}", f"      已保存官方原版备份: {backup_asar}"))
 
         atomic_replace_asar(asar_path, content_bytes=new_asar_bytes)
-        print(f"      已写入新的 app.asar（打包文件数: {packed_count}，未修改任何 .exe 及其签名）")
+        print(_t(f"      Updated app.asar ({packed_count} packed files; no .exe files or signatures modified)", f"      已写入新的 app.asar（打包文件数: {packed_count}，未修改任何 .exe 及其签名）"))
     finally:
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
 
     print("\n============================================================")
-    print("  安装完成！现在打开 Antigravity 即可生效：")
-    print("  1. 中文系统会自动显示官方简体中文界面；")
-    if info.get("mode") == "native-2.42+":
-        print("  2. 进入「设置 (Settings) → 外观 (Appearance)」即可看到官方原生")
-        print("     「语言 (Language)」下拉框，支持全部 30 种语言且免刷新实时切换；")
+    if UI_LANG == "zh":
+        print("  安装完成！现在打开 Antigravity 即可生效：")
+        print("  1. 中文系统会自动显示官方简体中文界面；")
+        if info.get("mode") == "native-2.42+":
+            print("  2. 进入「设置 (Settings) → 外观 (Appearance)」即可看到官方原生")
+            print("     「语言 (Language)」下拉框，支持全部 30 种语言且免刷新实时切换；")
+        else:
+            print("  2. 进入「设置 (Settings) → 外观 (Appearance)」可随时切换")
+            print("     「界面语言」（跟随系统 / 简体中文 / 繁體中文 / English 等 15 种语言）；")
+        print("  3. 若客户端自动更新后恢复英文，重新运行本脚本即可。")
     else:
-        print("  2. 进入「设置 (Settings) → 外观 (Appearance)」可随时切换")
-        print("     「界面语言」（跟随系统 / 简体中文 / 繁體中文 / English 等 15 种语言）；")
-    print("  3. 若客户端自动更新后恢复英文，重新运行本脚本即可。")
+        print("  Done! Launch Antigravity to use the official multi-language UI:")
+        print("  1. The interface automatically follows your Windows display language;")
+        if info.get("mode") == "native-2.42+":
+            print("  2. Open Settings -> Appearance to use the native Language dropdown")
+            print("     (30 official languages with instant live switching);")
+        else:
+            print("  2. Open Settings -> Appearance to switch between 15 official languages;")
+        print("  3. After an Antigravity auto-update, simply re-run this script.")
     print("============================================================")
     return 0
 
@@ -1061,14 +1112,14 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     asar_path = install_dir / "resources" / "app.asar"
 
     print("============================================================")
-    print("  Antigravity 一键还原官方原版")
+    print(_t("  Antigravity Desktop Restore Original Stock Client", "  Antigravity 一键还原官方原版"))
     print("============================================================")
 
     if not args.force:
         running = check_antigravity_running()
         if running:
-            print(f"\n[提示] 检测到以下进程正在运行: {', '.join(running)}")
-            print("请先完全退出 Antigravity（包括右下角系统托盘图标），然后再运行还原脚本。")
+            print(_t(f"\n[NOTICE] Running Antigravity process(es) detected: {', '.join(running)}", f"\n[提示] 检测到以下进程正在运行: {', '.join(running)}"))
+            print(_t("Please completely quit Antigravity (including the system tray icon) before restoring.", "请先完全退出 Antigravity（包括右下角系统托盘图标），然后再运行还原脚本。"))
             return 2
 
     backup_dir = work_dir / "backup"
@@ -1079,7 +1130,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         backup_asar = find_clean_backup(backup_dir, app_version)
         cur_ls_js = get_asar_file_bytes(cur_header, cur_blob, ["dist", "languageServer.js"]).decode("utf-8")
         if PATCH_MARKER_LS not in cur_ls_js:
-            print("[1/2] 当前 app.asar 已经是官方原版（无需覆盖）。")
+            print(_t("[1/2] app.asar is already the unmodified stock version.", "[1/2] 当前 app.asar 已经是官方原版（无需覆盖）。"))
         elif backup_asar and backup_asar.exists():
             meta_path = backup_dir / "meta.json"
             expected_sha = None
@@ -1093,26 +1144,30 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
             if expected_sha:
                 actual_sha = sha256_file(backup_asar)
                 if actual_sha != expected_sha:
-                    print(f"[错误] 备份文件 SHA256 校验失败，已拒绝覆盖！（期望 {expected_sha}，实际 {actual_sha}）")
+                    print(_t(f"[ERROR] Backup SHA256 mismatch! Refusing to overwrite (expected {expected_sha}, got {actual_sha}).", f"[错误] 备份文件 SHA256 校验失败，已拒绝覆盖！（期望 {expected_sha}，实际 {actual_sha}）"))
                     return 1
             atomic_replace_asar(asar_path, src_file=backup_asar)
-            sha_note = "已通过 SHA256 校验并" if expected_sha else ""
-            print(f"[1/2] {sha_note}逐字节还原官方原版 app.asar（来源: {backup_asar.name}）。")
+            if UI_LANG == "zh":
+                sha_note = "已通过 SHA256 校验并" if expected_sha else ""
+                print(f"[1/2] {sha_note}逐字节还原官方原版 app.asar（来源: {backup_asar.name}）。")
+            else:
+                sha_note = "Verified SHA256 and restored" if expected_sha else "Restored"
+                print(f"[1/2] {sha_note} original stock app.asar from {backup_asar.name}.")
         else:
-            print(f"[警告] 当前 app.asar 带有补丁，但未找到对应版本 {app_version} 的备份文件。")
-            print("       你可以通过重新运行官方 Antigravity 安装包覆盖安装来恢复。")
+            print(_t(f"[WARNING] app.asar is patched, but no backup found for version {app_version}.", f"[警告] 当前 app.asar 带有补丁，但未找到对应版本 {app_version} 的备份文件。"))
+            print(_t("          Re-run the official Antigravity installer to restore stock files.", "       你可以通过重新运行官方 Antigravity 安装包覆盖安装来恢复。"))
             return 1
     else:
-        print(f"[警告] 未找到 {asar_path}，跳过 app.asar 还原。")
+        print(_t(f"[WARNING] {asar_path} not found; skipping app.asar restore.", f"[警告] 未找到 {asar_path}，跳过 app.asar 还原。"))
 
     web_dir = work_dir / "web"
     if web_dir.exists():
         shutil.rmtree(web_dir)
-        print(f"[2/2] 已清理提取的前端目录: {web_dir}")
+        print(_t(f"[2/2] Cleaned extracted web directory: {web_dir}", f"[2/2] 已清理提取的前端目录: {web_dir}"))
     else:
-        print("[2/2] 无需清理前端目录。")
+        print(_t("[2/2] No extracted web directory to clean.", "[2/2] 无需清理前端目录。"))
 
-    print("\n还原完成！现在打开 Antigravity 即恢复 100% 官方原版状态。")
+    print(_t("\nRestore complete! Antigravity is back to 100% stock state.", "\n还原完成！现在打开 Antigravity 即恢复 100% 官方原版状态。"))
     return 0
 
 
@@ -1121,34 +1176,38 @@ def cmd_status(args: argparse.Namespace) -> int:
     work_dir = Path(args.work_dir)
     asar_path = install_dir / "resources" / "app.asar"
 
-    print(f"安装目录  : {install_dir}")
+    print(f"{_t('Install dir', '安装目录  ')}: {install_dir}")
     if asar_path.exists():
         h, b, _ = read_asar(asar_path)
         app_version = read_app_version_from_asar(h, b, install_dir)
-        print(f"客户端版本: {app_version}")
+        print(f"{_t('App version', '客户端版本')}: {app_version}")
         ls_js = get_asar_file_bytes(h, b, ["dist", "languageServer.js"]).decode("utf-8")
         patched = PATCH_MARKER_LS in ls_js
-        print(f"补丁状态  : {'已启用多语言补丁' if patched else '官方原版（未打补丁）'}")
+        print(f"{_t('Patch state', '补丁状态  ')}: {_t('Patched (i18n enabled)', '已启用多语言补丁') if patched else _t('Stock (unpatched)', '官方原版（未打补丁）')}")
         found_backup = find_clean_backup(work_dir / "backup", app_version)
-        print(f"原版备份  : {'存在 (' + str(found_backup) + ')' if found_backup else '无'}")
+        print(f"{_t('Backup     ', '原版备份  ')}: {found_backup if found_backup else _t('None', '无')}")
     else:
-        print("补丁状态  : 未找到 app.asar")
-    print(f"前端目录  : {'存在 (' + str(work_dir / 'web') + ')' if (work_dir / 'web').exists() else '无'}")
+        print(f"{_t('Patch state', '补丁状态  ')}: {_t('app.asar not found', '未找到 app.asar')}")
+    print(f"{_t('Web bundle ', '前端目录  ')}: {(work_dir / 'web') if (work_dir / 'web').exists() else _t('None', '无')}")
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Antigravity 官方中文语言包 + Settings 语言选择器工具")
+    global UI_LANG
+    parser = argparse.ArgumentParser(description="Antigravity Desktop Official i18n Enabler (Windows)")
     parser.add_argument(
         "action",
         choices=["install", "uninstall", "status"],
-        help="执行操作: install(安装/更新补丁), uninstall(一键还原原版), status(查看状态)",
+        help="Action: install (enable i18n), uninstall (restore stock), status (inspect state)",
     )
-    parser.add_argument("--install-dir", default=None, help="Antigravity 安装目录（留空则自动探测）")
-    parser.add_argument("--work-dir", default=str(default_work_dir()), help="补丁工作目录（存放前端与备份）")
-    parser.add_argument("--dry-run", action="store_true", help="仅在工作目录生成测试产物，不修改官方安装目录")
-    parser.add_argument("--force", action="store_true", help="跳过 Antigravity 运行中检查")
+    parser.add_argument("--install-dir", default=None, help="Antigravity installation directory (auto-detected if omitted)")
+    parser.add_argument("--work-dir", default=str(default_work_dir()), help="Working directory for web bundle & backups")
+    parser.add_argument("--lang", choices=["auto", "en", "zh"], default="auto", help="CLI output language (auto/en/zh)")
+    parser.add_argument("--dry-run", action="store_true", help="Generate test artifacts without modifying installation")
+    parser.add_argument("--force", action="store_true", help="Skip running-process check")
     args = parser.parse_args()
+
+    UI_LANG = _detect_default_cli_lang() if args.lang == "auto" else args.lang
 
     if args.action == "install":
         return cmd_install(args)
@@ -1161,5 +1220,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as exc:
-        print(f"\n[执行失败] {exc}")
+        print(f"\n{_t('[FAILED]', '[执行失败]')} {exc}")
         sys.exit(1)
