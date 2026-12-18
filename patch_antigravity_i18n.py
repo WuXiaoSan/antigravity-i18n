@@ -29,6 +29,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -38,6 +39,7 @@ PATCH_MARKER_LS = "AGY_I18N_PATCH_START"
 PATCH_MARKER_MAIN = "__agyLanguageSettingRow"
 PATCH_MARKER_NATIVE = "AGY_I18N_MAIN_PATCH"
 ASAR_BLOCK_SIZE = 4 * 1024 * 1024  # 4 MiB, matching Electron asar spec
+MAX_KEPT_BACKUPS = 3
 
 
 class AlreadyOfficiallyEnabled(Exception):
@@ -147,19 +149,19 @@ def calc_asar_integrity(data: bytes) -> Dict[str, object]:
 
 
 def check_antigravity_running() -> List[str]:
-    """Return list of running Antigravity process names on Windows."""
+    """Return list of running Antigravity process names on Windows (encoding-safe CSV match)."""
     if os.name != "nt":
         return []
     running = []
     for exe in ("Antigravity.exe", "language_server.exe"):
         try:
             proc = subprocess.run(
-                ["tasklist", "/FI", f"IMAGENAME eq {exe}", "/NH"],
+                ["tasklist", "/FI", f"IMAGENAME eq {exe}", "/FO", "CSV", "/NH"],
                 capture_output=True,
-                text=True,
                 timeout=5,
             )
-            if exe.lower() in (proc.stdout or "").lower():
+            needle = f'"{exe}"'.lower().encode("ascii")
+            if needle in (proc.stdout or b"").lower():
                 running.append(exe)
         except Exception:
             pass
@@ -203,106 +205,152 @@ def find_matching_delimiter(src: str, open_idx: int, open_ch: str, close_ch: str
 # ---------------------------------------------------------------------------
 
 def extract_embedded_web_zip(ls_path: Path) -> bytes:
-    """Locate and extract the embedded Web UI ZIP payload inside language_server.exe."""
+    """
+    Locate and extract the embedded Web UI ZIP payload inside language_server.exe.
+    Iterates candidate marker & EOCD offsets to avoid false positives from string tables
+    or random compressed bytes matching PK\\x05\\x06.
+    """
     data = ls_path.read_bytes()
+    data_len = len(data)
     zh_marker = b"i18n/zh-CN.json"
-    zh_pos = data.find(zh_marker)
-    if zh_pos == -1:
-        raise RuntimeError("未在 language_server.exe 中找到官方内置 i18n/zh-CN.json，客户端版本可能不兼容。")
+    max_eocd_window = 64 * 1024 * 1024  # 64 MiB upper bound for web bundle
 
-    eocd_pos = data.find(b"PK\x05\x06", zh_pos)
-    if eocd_pos == -1:
-        raise RuntimeError("未找到内置 Web UI ZIP 的 EOCD 结尾标记。")
+    search_from = 0
+    seen_ranges = set()
+    while True:
+        zh_pos = data.find(zh_marker, search_from)
+        if zh_pos == -1:
+            break
+        search_from = zh_pos + len(zh_marker)
 
-    _, _, _, _, entries, cd_size, cd_offset, comment_len = struct.unpack(
-        "<IHHHHIIH", data[eocd_pos : eocd_pos + 22]
-    )
-    cd_start = eocd_pos - cd_size
-    if data[cd_start : cd_start + 4] != b"PK\x01\x02":
-        raise RuntimeError("内置 Web UI ZIP 的中央目录签名校验失败。")
+        eocd_search = zh_pos
+        eocd_limit = min(data_len, zh_pos + max_eocd_window)
+        while True:
+            eocd_pos = data.find(b"PK\x05\x06", eocd_search, eocd_limit)
+            if eocd_pos == -1 or eocd_pos + 22 > data_len:
+                break
+            eocd_search = eocd_pos + 4
 
-    zip_start = cd_start - cd_offset
-    zip_end = eocd_pos + 22 + comment_len
-    if data[zip_start : zip_start + 4] != b"PK\x03\x04":
-        raise RuntimeError("内置 Web UI ZIP 的起始签名校验失败。")
+            _, _, _, _, _entries, cd_size, cd_offset, comment_len = struct.unpack(
+                "<IHHHHIIH", data[eocd_pos : eocd_pos + 22]
+            )
+            cd_start = eocd_pos - cd_size
+            zip_start = cd_start - cd_offset
+            zip_end = eocd_pos + 22 + comment_len
+            if not (0 <= zip_start < cd_start < eocd_pos and zip_end <= data_len):
+                continue
+            if data[cd_start : cd_start + 4] != b"PK\x01\x02":
+                continue
+            if data[zip_start : zip_start + 4] != b"PK\x03\x04":
+                continue
+            if (zip_start, zip_end) in seen_ranges:
+                continue
+            seen_ranges.add((zip_start, zip_end))
 
-    zip_bytes = data[zip_start:zip_end]
-    # Validate zip integrity
-    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-        names = zf.namelist()
-        if "main.js" not in names or "i18n/zh-CN.json" not in names:
-            raise RuntimeError("提取的内置资源包缺少 main.js 或 i18n/zh-CN.json。")
-    return zip_bytes
+            zip_bytes = data[zip_start:zip_end]
+            try:
+                with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                    names = set(zf.namelist())
+                    if "main.js" in names and "i18n/zh-CN.json" in names:
+                        return zip_bytes
+            except zipfile.BadZipFile:
+                continue
+
+    raise RuntimeError("未在 language_server.exe 中找到有效的官方内置 Web UI 资源包（含 main.js 与 i18n/zh-CN.json）。")
+
+
+def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path) -> None:
+    """Safely extract all ZIP members while blocking path traversal (Zip Slip)."""
+    dest_root = dest_dir.resolve()
+    for member in zf.infolist():
+        name = member.filename
+        if name.startswith(("/", "\\")) or ".." in Path(name).parts:
+            raise RuntimeError(f"检测到非法 ZIP 成员路径: {name}")
+        target = (dest_root / name).resolve()
+        try:
+            target.relative_to(dest_root)
+        except ValueError:
+            raise RuntimeError(f"检测到 ZIP 路径穿越风险: {name}")
+    zf.extractall(dest_dir)
 
 
 # ---------------------------------------------------------------------------
 # Patching frontend main.js (i18n enable + Settings -> Appearance language UI)
 # ---------------------------------------------------------------------------
 
+def _find_enclosing_i18n_gate_functions(main_js: str) -> List[Tuple[int, int, str, str, str]]:
+    """
+    Find functions whose balanced '{...}' body genuinely encloses '"enable-i18n"'
+    (excluding customFlag:"enable-i18n" inside runtimeGating). This prevents any
+    cross-function regex false matches.
+    Returns deduplicated tuples: (fn_start, close_brace, kind, decl, fn_name).
+    """
+    header_pats = [
+        ("async-fn", re.compile(r'async\s+function\s+(?P<fn>[A-Za-z0-9_$]+)\s*\([^)]*\)\s*\{')),
+        ("arrow-fn", re.compile(r'(?P<decl>\b(?:var|let|const)\s+)(?P<fn>[A-Za-z0-9_$]+)\s*=\s*async\s*\([^)]*\)\s*=>\s*\{')),
+    ]
+    found: Dict[Tuple[int, int], Tuple[int, int, str, str, str]] = {}
+
+    for m_flag in re.finditer(r'"enable-i18n"', main_js):
+        pos = m_flag.start()
+        # Skip runtimeGating customFlag:"enable-i18n"
+        before_short = main_js[max(0, pos - 24) : pos]
+        if re.search(r'customFlag\s*:\s*$', before_short):
+            continue
+
+        win_start = max(0, pos - 1600)
+        window = main_js[win_start:pos]
+        # Prefer the innermost enclosing function whose balanced brace covers `pos`
+        best_for_pos: Optional[Tuple[int, int, str, str, str]] = None
+        for kind, pat in header_pats:
+            for hm in pat.finditer(window):
+                abs_start = win_start + hm.start()
+                open_brace = win_start + hm.end() - 1
+                try:
+                    close_brace = find_matching_delimiter(main_js, open_brace, "{", "}")
+                except ValueError:
+                    continue
+                if open_brace < pos < close_brace:
+                    decl = hm.group("decl") if kind == "arrow-fn" else ""
+                    cand = (abs_start, close_brace, kind, decl, hm.group("fn"))
+                    if best_for_pos is None or (close_brace - abs_start) < (best_for_pos[1] - best_for_pos[0]):
+                        best_for_pos = cand
+        if best_for_pos is not None:
+            found[(best_for_pos[0], best_for_pos[1])] = best_for_pos
+
+    return list(found.values())
+
+
 def patch_web_main_js_native_242(main_js: str) -> Tuple[str, Dict[str, str]]:
     """
     For Antigravity 2.42.0+ (which already includes Google's official multi-language i18n
     engine + official Settings -> Appearance -> Language UI + zero-reload live switching):
-    Unlock the official 'enable-i18n' feature gates with multi-strategy resilient matching
-    so future minor/major updates keep working without hardcoded version numbers.
+    Unlock the official 'enable-i18n' feature gates with balanced-scope matching
+    so future minor/major updates keep working without cross-function false matches.
     """
     gate1_desc = ""
+    enclosing_fns = _find_enclosing_i18n_gate_functions(main_js)
 
-    # Strategy 1A: async function <fn>(...){ ... ["enable-i18n"] ... "enable-i18n" ... }
-    gate1a_pat = re.compile(
-        r'async\s+function\s+(?P<fn>[A-Za-z0-9_$]+)\s*\([^)]*\)\s*\{'
-        r'[\s\S]{0,800}?\["enable-i18n"\][\s\S]{0,500}?"enable-i18n"'
-    )
-    # Strategy 1B: single-reference async function <fn>(...){ ... "enable-i18n" ... }
-    gate1b_pat = re.compile(
-        r'async\s+function\s+(?P<fn>[A-Za-z0-9_$]+)\s*\([^)]*\)\s*\{'
-        r'[\s\S]{0,600}?"enable-i18n"'
-    )
-    # Strategy 1C: var/let/const <fn> = async (...) => { ... "enable-i18n" ... }
-    gate1c_pat = re.compile(
-        r'(?P<decl>\b(?:var|let|const)\s+)(?P<fn>[A-Za-z0-9_$]+)\s*=\s*async\s*\([^)]*\)\s*=>\s*\{'
-        r'[\s\S]{0,800}?"enable-i18n"'
-    )
-    # Strategy 1D: inline enabled: fn(x, "enable-i18n")
-    gate1d_pat = re.compile(
-        r'(enabled\s*:\s*)[A-Za-z0-9_$]+\s*\([^,)]+,\s*"enable-i18n"\s*\)'
-    )
-
-    m1a = list(gate1a_pat.finditer(main_js))
-    m1b = list(gate1b_pat.finditer(main_js)) if len(m1a) != 1 else []
-    m1c = list(gate1c_pat.finditer(main_js)) if (len(m1a) != 1 and len(m1b) != 1) else []
-    m1d = list(gate1d_pat.finditer(main_js)) if (len(m1a) != 1 and len(m1b) != 1 and len(m1c) != 1) else []
-
-    if len(m1a) == 1:
-        m = m1a[0]
-        fn_name = m.group("fn")
-        open_brace = main_js.index("{", main_js.index(")", m.start()))
-        close_brace = find_matching_delimiter(main_js, open_brace, "{", "}")
-        main_js = main_js[: m.start()] + f"function {fn_name}(){{/* {PATCH_MARKER_NATIVE} */return!0}}" + main_js[close_brace + 1 :]
-        gate1_desc = f"{fn_name} (async-fn)"
-    elif len(m1b) == 1:
-        m = m1b[0]
-        fn_name = m.group("fn")
-        open_brace = main_js.index("{", main_js.index(")", m.start()))
-        close_brace = find_matching_delimiter(main_js, open_brace, "{", "}")
-        main_js = main_js[: m.start()] + f"function {fn_name}(){{/* {PATCH_MARKER_NATIVE} */return!0}}" + main_js[close_brace + 1 :]
-        gate1_desc = f"{fn_name} (async-fn-simple)"
-    elif len(m1c) == 1:
-        m = m1c[0]
-        fn_name = m.group("fn")
-        decl = m.group("decl")
-        open_brace = main_js.index("{", main_js.index("=>", m.start()))
-        close_brace = find_matching_delimiter(main_js, open_brace, "{", "}")
-        main_js = main_js[: m.start()] + f"{decl}{fn_name}=()=>(/* {PATCH_MARKER_NATIVE} */!0)" + main_js[close_brace + 1 :]
-        gate1_desc = f"{fn_name} (arrow-fn)"
-    elif len(m1d) == 1:
-        m = m1d[0]
-        main_js = main_js[: m.start()] + f"{m.group(1)}(/* {PATCH_MARKER_NATIVE} */!0)" + main_js[m.end() :]
-        gate1_desc = "inline-enabled"
+    if len(enclosing_fns) == 1:
+        fn_start, close_brace, kind, decl, fn_name = enclosing_fns[0]
+        if kind == "async-fn":
+            rep = f"function {fn_name}(){{/* {PATCH_MARKER_NATIVE} */return!0}}"
+        else:
+            rep = f"{decl}{fn_name}=()=>(/* {PATCH_MARKER_NATIVE} */!0)"
+        main_js = main_js[:fn_start] + rep + main_js[close_brace + 1 :]
+        gate1_desc = f"{fn_name} ({kind})"
     else:
-        raise RuntimeError(
-            f"无法唯一定位 enable-i18n 启动开关函数（策略匹配数: 1A={len(m1a)}, 1B={len(m1b)}, 1C={len(m1c)}, 1D={len(m1d)}）。"
-        )
+        # Fallback: inline enabled: fn(x, "enable-i18n")
+        gate1d_pat = re.compile(r'(enabled\s*:\s*)[A-Za-z0-9_$]+\s*\([^,)]+,\s*"enable-i18n"\s*\)')
+        m1d = list(gate1d_pat.finditer(main_js))
+        if len(m1d) == 1:
+            m = m1d[0]
+            main_js = main_js[: m.start()] + f"{m.group(1)}(/* {PATCH_MARKER_NATIVE} */!0)" + main_js[m.end() :]
+            gate1_desc = "inline-enabled"
+        else:
+            raise RuntimeError(
+                f"无法唯一定位 enable-i18n 启动开关函数（函数匹配数={len(enclosing_fns)}, 内联匹配数={len(m1d)}）。"
+            )
 
     # Gate 2: Strip customFlag:"enable-i18n" inside i18n runtimeGating regardless of property position
     gate2_status = "not-present"
@@ -310,12 +358,10 @@ def patch_web_main_js_native_242(main_js: str) -> Tuple[str, Dict[str, str]]:
     g2_blocks = list(i18n_block_pat.finditer(main_js))
     if len(g2_blocks) == 1:
         bm = g2_blocks[0]
-        flag_pos = main_js.index('customFlag', bm.start())
-        # Locate enclosing runtimeGating { ... }
+        flag_pos = main_js.index("customFlag", bm.start())
         rg_open = main_js.rfind("{", bm.start(), flag_pos)
         rg_close = find_matching_delimiter(main_js, rg_open, "{", "}")
         rg_inner = main_js[rg_open + 1 : rg_close]
-        # Remove customFlag:"enable-i18n" whether trailing, leading, or sole key
         new_inner, n_sub = re.subn(r',\s*customFlag\s*:\s*"enable-i18n"', "", rg_inner)
         if n_sub == 0:
             new_inner, n_sub = re.subn(r'customFlag\s*:\s*"enable-i18n"\s*,?', "", rg_inner)
@@ -741,8 +787,102 @@ def find_clean_backup(backup_dir: Path, app_version: str) -> Optional[Path]:
     return None
 
 
+def load_backup_meta(meta_path: Path) -> Dict[str, object]:
+    if not meta_path.exists():
+        return {"backups": {}}
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            if isinstance(raw.get("backups"), dict):
+                return raw
+            # Migrate legacy single-version meta.json
+            backups = {}
+            ver = raw.get("version")
+            sha = raw.get("orig_asar_sha256")
+            bfile = raw.get("backup_file")
+            if ver and sha and bfile:
+                backups[str(ver)] = {
+                    "sha256": str(sha),
+                    "backup_file": str(bfile),
+                    "updated_at": int(time.time()),
+                }
+            return {"backups": backups}
+    except Exception:
+        pass
+    return {"backups": {}}
+
+
+def record_backup_meta(
+    meta_path: Path, app_version: str, install_dir: Path, backup_asar: Path, sha256_hex: str
+) -> None:
+    meta = load_backup_meta(meta_path)
+    backups = meta.setdefault("backups", {})
+    assert isinstance(backups, dict)
+    backups[app_version] = {
+        "sha256": sha256_hex,
+        "backup_file": str(backup_asar),
+        "install_dir": str(install_dir),
+        "updated_at": int(time.time()),
+    }
+    meta["latest_version"] = app_version
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def prune_old_backups(backup_dir: Path, keep_file: Path, meta_path: Path, max_keep: int = MAX_KEPT_BACKUPS) -> None:
+    """Keep at most `max_keep` original app.asar backups, always retaining `keep_file`."""
+    all_baks = sorted(
+        backup_dir.glob("app.asar.*.orig"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    kept = []
+    removed_names = set()
+    for p in all_baks:
+        if p.resolve() == keep_file.resolve() or len(kept) < max_keep:
+            kept.append(p)
+        else:
+            try:
+                p.unlink()
+                removed_names.add(str(p))
+            except OSError:
+                pass
+    if removed_names and meta_path.exists():
+        meta = load_backup_meta(meta_path)
+        backups = meta.get("backups")
+        if isinstance(backups, dict):
+            stale_keys = [k for k, v in backups.items() if isinstance(v, dict) and v.get("backup_file") in removed_names]
+            for k in stale_keys:
+                backups.pop(k, None)
+            meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def atomic_replace_asar(asar_path: Path, content_bytes: Optional[bytes] = None, src_file: Optional[Path] = None) -> None:
+    """Write/restore app.asar atomically with clear permission/lock diagnostics."""
+    tmp_asar = asar_path.with_suffix(".asar.tmp")
+    try:
+        if content_bytes is not None:
+            tmp_asar.write_bytes(content_bytes)
+        elif src_file is not None:
+            shutil.copy2(src_file, tmp_asar)
+        else:
+            raise ValueError("Either content_bytes or src_file must be provided")
+        os.replace(tmp_asar, asar_path)
+    except PermissionError as exc:
+        try:
+            if tmp_asar.exists():
+                tmp_asar.unlink()
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"无权写入 {asar_path}。\n"
+            f"可能原因：\n"
+            f"  1. Antigravity 仍在后台运行并占用文件（请检查右下角系统托盘并彻底退出）；\n"
+            f"  2. 客户端安装在 Program Files 等受保护目录，需要右键点击 .cmd 脚本选择「以管理员身份运行」。"
+        ) from exc
+
+
 def cmd_install(args: argparse.Namespace) -> int:
-    install_dir = Path(args.install_dir)
+    install_dir = Path(args.install_dir) if args.install_dir else default_install_dir()
     work_dir = Path(args.work_dir)
     dry_run = bool(args.dry_run)
 
@@ -750,7 +890,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     ls_path = install_dir / "resources" / "bin" / "language_server.exe"
 
     print("============================================================")
-    print("  Antigravity 官方中文语言包 + Settings 语言选择器（透明版）")
+    print("  Antigravity 官方多语言启用工具（透明开源版）")
     print("============================================================")
     print(f"安装目录: {install_dir}")
     print(f"工作目录: {work_dir}")
@@ -760,6 +900,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     for req in (asar_path, ls_path):
         if not req.exists():
             print(f"[错误] 找不到文件: {req}")
+            print("       如果安装在自定义路径，可通过 --install-dir <路径> 手动指定。")
             return 1
 
     cur_header, cur_blob, _ = read_asar(asar_path)
@@ -773,134 +914,132 @@ def cmd_install(args: argparse.Namespace) -> int:
             print("请先完全退出 Antigravity（包括右下角系统托盘图标），然后再运行本脚本。")
             return 2
 
-    # Step 1: Extract official embedded web UI ZIP from language_server.exe into versioned folder
+    # Step 1: Extract official embedded web UI ZIP into an isolated staging directory first
     print("\n[1/4] 从官方 language_server.exe 提取内置 Web UI 资源包...")
     zip_bytes = extract_embedded_web_zip(ls_path)
     web_root = work_dir / "web"
     web_dir = web_root / app_version
-    if web_root.exists():
-        shutil.rmtree(web_root)
-    web_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = work_dir / "web.staging"
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir)
+    staging_dir.mkdir(parents=True, exist_ok=True)
 
-    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-        zf.extractall(web_dir)
-        zh_entries = len(json.loads(zf.read("i18n/zh-CN.json").decode("utf-8")))
-        i18n_count = sum(1 for n in zf.namelist() if n.startswith("i18n/") and n.endswith(".json"))
-        print(f"      已提取 {len(zf.namelist())} 个文件（内置 {i18n_count} 个语言包，zh-CN 共 {zh_entries} 条文案）")
-
-    # Step 2: Patch extracted web main.js
-    print("[2/4] 修改提取出的前端 main.js（解锁官方多语言开关）...")
-    main_js_path = web_dir / "main.js"
-    orig_main_js = main_js_path.read_text(encoding="utf-8")
     try:
-        patched_main_js, info = patch_web_main_js(orig_main_js)
-    except AlreadyOfficiallyEnabled as notice:
-        print(f"\n[好消息] {notice}")
-        print("无需修改客户端文件，直接打开官方原版 Antigravity 即可使用！")
-        if web_root.exists():
-            shutil.rmtree(web_root, ignore_errors=True)
-        return 0
-    main_js_path.write_text(patched_main_js, encoding="utf-8")
-    if info.get("mode") == "native-2.42+":
-        print(
-            f"      检测到官方内置语言设置界面（2.42+ 原生模式）！"
-            f"仅解锁开关: gate={info['i18n_fn']}, runtimeGating={info['runtime_gating']}"
-        )
-    else:
-        print(
-            f"      兼容模式（2.41.x 注入设置项）: i18n={info['i18n_fn']}, row={info['row_component']}, "
-            f"select={info['select_component']}, react={info['react_ns']}"
-        )
-    node_bin = shutil.which("node")
-    if node_bin:
-        chk = subprocess.run([node_bin, "--check", str(main_js_path)], capture_output=True, text=True)
-        if chk.returncode != 0:
-            raise RuntimeError(f"修改后的 main.js 语法校验失败，已中止安装:\n{chk.stderr}")
-        print("      语法校验: main.js 通过 node --check")
-    else:
-        print("      语法校验: 未检测到 Node.js，跳过额外语法检查（不影响安装）")
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            safe_extract_zip(zf, staging_dir)
+            zh_entries = len(json.loads(zf.read("i18n/zh-CN.json").decode("utf-8")))
+            i18n_count = sum(1 for n in zf.namelist() if n.startswith("i18n/") and n.endswith(".json"))
+            print(f"      已提取 {len(zf.namelist())} 个文件（内置 {i18n_count} 个语言包，zh-CN 共 {zh_entries} 条文案）")
 
-    # Step 3: Resolve clean original app.asar (backup or current)
-    print("[3/4] 准备干净的 app.asar 备份并修改 dist/languageServer.js...")
-    backup_dir = work_dir / "backup"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    backup_asar = backup_dir / f"app.asar.{app_version}.orig"
-    meta_path = backup_dir / "meta.json"
-
-    cur_ls_js = get_asar_file_bytes(cur_header, cur_blob, ["dist", "languageServer.js"]).decode("utf-8")
-
-    if PATCH_MARKER_LS in cur_ls_js:
-        found_backup = find_clean_backup(backup_dir, app_version)
-        if not found_backup:
-            print(f"[错误] 当前 app.asar 已被打过补丁，但找不到原版备份: {backup_asar}")
-            return 1
-        if found_backup != backup_asar and not dry_run:
-            shutil.copy2(found_backup, backup_asar)
-            meta = {
-                "version": app_version,
-                "install_dir": str(install_dir),
-                "orig_asar_sha256": sha256_file(backup_asar),
-                "backup_file": str(backup_asar),
-            }
-            meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-            print(f"      已自动迁移原版备份: {found_backup.name} -> {backup_asar.name}")
-            base_asar_path = backup_asar
-        else:
-            print(f"      检测到当前版本已打过补丁，将基于原版备份重新生成: {found_backup.name}")
-            base_asar_path = found_backup
-    else:
-        if not dry_run:
-            shutil.copy2(asar_path, backup_asar)
-            meta = {
-                "version": app_version,
-                "install_dir": str(install_dir),
-                "orig_asar_sha256": sha256_file(asar_path),
-                "backup_file": str(backup_asar),
-            }
-            meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-            print(f"      已保存官方原版备份: {backup_asar}")
-        else:
-            print("      DRY-RUN: 跳过写入备份元数据")
-        base_asar_path = asar_path
-
-    base_header, base_blob, _ = read_asar(base_asar_path)
-    base_ls_js = get_asar_file_bytes(base_header, base_blob, ["dist", "languageServer.js"]).decode("utf-8")
-    patched_ls_js = patch_language_server_js(base_ls_js, web_dir, app_version)
-    if node_bin:
-        tmp_ls = work_dir / ".languageServer.check.js"
+        # Step 2: Patch extracted web main.js inside staging directory (does not touch live web/ yet)
+        print("[2/4] 修改提取出的前端 main.js（解锁官方多语言开关）...")
+        staging_main_js = staging_dir / "main.js"
+        orig_main_js = staging_main_js.read_text(encoding="utf-8")
         try:
-            tmp_ls.write_text(patched_ls_js, encoding="utf-8")
-            chk2 = subprocess.run([node_bin, "--check", str(tmp_ls)], capture_output=True, text=True)
-            if chk2.returncode != 0:
-                raise RuntimeError(f"修改后的 languageServer.js 语法校验失败，已中止安装:\n{chk2.stderr}")
-            print("      语法校验: languageServer.js 通过 node --check")
-        finally:
-            if tmp_ls.exists():
-                tmp_ls.unlink()
+            patched_main_js, info = patch_web_main_js(orig_main_js)
+        except AlreadyOfficiallyEnabled as notice:
+            print(f"\n[好消息] {notice}")
+            print("无需修改客户端文件，直接打开官方原版 Antigravity 即可使用！")
+            return 0
+        staging_main_js.write_text(patched_main_js, encoding="utf-8")
+        if info.get("mode") == "native-2.42+":
+            print(
+                f"      检测到官方内置语言设置界面（2.42+ 原生模式）！"
+                f"仅解锁开关: gate={info['i18n_fn']}, runtimeGating={info['runtime_gating']}"
+            )
+        else:
+            print(
+                f"      兼容模式（2.41.x 注入设置项）: i18n={info['i18n_fn']}, row={info['row_component']}, "
+                f"select={info['select_component']}, react={info['react_ns']}"
+            )
+        node_bin = shutil.which("node")
+        if node_bin:
+            chk = subprocess.run([node_bin, "--check", str(staging_main_js)], capture_output=True, text=True)
+            if chk.returncode != 0:
+                raise RuntimeError(f"修改后的 main.js 语法校验失败，已中止安装:\n{chk.stderr}")
+            print("      语法校验: main.js 通过 node --check")
+        else:
+            print("      语法校验: 未检测到 Node.js，跳过额外语法检查（不影响安装）")
 
-    # Step 4: Repack app.asar cleanly
-    print("[4/4] 重新打包 app.asar（其余文件逐字节保留，自动重算 SHA256 integrity）...")
-    new_asar_bytes, packed_count = repack_asar_with_replacements(
-        base_header,
-        base_blob,
-        {("dist", "languageServer.js"): patched_ls_js.encode("utf-8")},
-    )
+        # Step 3: Resolve clean original app.asar (backup or current)
+        print("[3/4] 准备干净的 app.asar 备份并修改 dist/languageServer.js...")
+        backup_dir = work_dir / "backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_asar = backup_dir / f"app.asar.{app_version}.orig"
+        meta_path = backup_dir / "meta.json"
 
-    if dry_run:
-        test_asar_out = work_dir / "app.asar.patched.test"
-        test_ls_out = work_dir / "languageServer.patched.test.js"
-        test_asar_out.write_bytes(new_asar_bytes)
-        test_ls_out.write_text(patched_ls_js, encoding="utf-8")
-        print(f"      DRY-RUN 完成！打包文件数: {packed_count}")
-        print(f"      测试产物: {test_asar_out}")
-        print(f"      测试前端: {main_js_path}")
-        print(f"      测试 LS : {test_ls_out}")
-        return 0
+        cur_ls_js = get_asar_file_bytes(cur_header, cur_blob, ["dist", "languageServer.js"]).decode("utf-8")
+        need_save_new_backup = False
 
-    tmp_asar = asar_path.with_suffix(".asar.tmp")
-    tmp_asar.write_bytes(new_asar_bytes)
-    os.replace(tmp_asar, asar_path)
-    print(f"      已写入新的 app.asar（打包文件数: {packed_count}，未修改任何 .exe 及其签名）")
+        if PATCH_MARKER_LS in cur_ls_js:
+            found_backup = find_clean_backup(backup_dir, app_version)
+            if not found_backup:
+                print(f"[错误] 当前 app.asar 已被打过补丁，但找不到原版备份: {backup_asar}")
+                return 1
+            if found_backup != backup_asar and not dry_run:
+                shutil.copy2(found_backup, backup_asar)
+                record_backup_meta(meta_path, app_version, install_dir, backup_asar, sha256_file(backup_asar))
+                prune_old_backups(backup_dir, backup_asar, meta_path)
+                print(f"      已自动迁移原版备份: {found_backup.name} -> {backup_asar.name}")
+                base_asar_path = backup_asar
+            else:
+                print(f"      检测到当前版本已打过补丁，将基于原版备份重新生成: {found_backup.name}")
+                base_asar_path = found_backup
+        else:
+            need_save_new_backup = not dry_run
+            base_asar_path = asar_path
+
+        base_header, base_blob, _ = read_asar(base_asar_path)
+        base_ls_js = get_asar_file_bytes(base_header, base_blob, ["dist", "languageServer.js"]).decode("utf-8")
+        patched_ls_js = patch_language_server_js(base_ls_js, web_dir, app_version)
+        if node_bin:
+            tmp_ls = work_dir / ".languageServer.check.js"
+            try:
+                tmp_ls.write_text(patched_ls_js, encoding="utf-8")
+                chk2 = subprocess.run([node_bin, "--check", str(tmp_ls)], capture_output=True, text=True)
+                if chk2.returncode != 0:
+                    raise RuntimeError(f"修改后的 languageServer.js 语法校验失败，已中止安装:\n{chk2.stderr}")
+                print("      语法校验: languageServer.js 通过 node --check")
+            finally:
+                if tmp_ls.exists():
+                    tmp_ls.unlink()
+
+        # Step 4: Repack app.asar cleanly, then promote staging -> web/<version>
+        print("[4/4] 重新打包 app.asar（其余文件逐字节保留，自动重算 SHA256 integrity）...")
+        new_asar_bytes, packed_count = repack_asar_with_replacements(
+            base_header,
+            base_blob,
+            {("dist", "languageServer.js"): patched_ls_js.encode("utf-8")},
+        )
+
+        # All validations passed — promote staging directory into final versioned web_dir
+        if web_root.exists():
+            shutil.rmtree(web_root)
+        web_root.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(staging_dir), str(web_dir))
+
+        if dry_run:
+            test_asar_out = work_dir / "app.asar.patched.test"
+            test_ls_out = work_dir / "languageServer.patched.test.js"
+            test_asar_out.write_bytes(new_asar_bytes)
+            test_ls_out.write_text(patched_ls_js, encoding="utf-8")
+            print(f"      DRY-RUN 完成！打包文件数: {packed_count}")
+            print(f"      测试产物: {test_asar_out}")
+            print(f"      测试前端: {web_dir / 'main.js'}")
+            print(f"      测试 LS : {test_ls_out}")
+            return 0
+
+        if need_save_new_backup:
+            shutil.copy2(asar_path, backup_asar)
+            record_backup_meta(meta_path, app_version, install_dir, backup_asar, sha256_file(asar_path))
+            prune_old_backups(backup_dir, backup_asar, meta_path)
+            print(f"      已保存官方原版备份: {backup_asar}")
+
+        atomic_replace_asar(asar_path, content_bytes=new_asar_bytes)
+        print(f"      已写入新的 app.asar（打包文件数: {packed_count}，未修改任何 .exe 及其签名）")
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
     print("\n============================================================")
     print("  安装完成！现在打开 Antigravity 即可生效：")
@@ -917,7 +1056,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
-    install_dir = Path(args.install_dir)
+    install_dir = Path(args.install_dir) if args.install_dir else default_install_dir()
     work_dir = Path(args.work_dir)
     asar_path = install_dir / "resources" / "app.asar"
 
@@ -943,20 +1082,22 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
             print("[1/2] 当前 app.asar 已经是官方原版（无需覆盖）。")
         elif backup_asar and backup_asar.exists():
             meta_path = backup_dir / "meta.json"
+            expected_sha = None
             if meta_path.exists():
-                try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    if meta.get("backup_file") == str(backup_asar) and meta.get("orig_asar_sha256"):
-                        actual_sha = sha256_file(backup_asar)
-                        if actual_sha != meta["orig_asar_sha256"]:
-                            print(f"[错误] 备份文件 SHA256 校验失败，已拒绝覆盖！（期望 {meta['orig_asar_sha256']}，实际 {actual_sha}）")
-                            return 1
-                except Exception as exc:
-                    print(f"[警告] 读取备份元数据失败，将继续还原: {exc}")
-            tmp_asar = asar_path.with_suffix(".asar.restore.tmp")
-            shutil.copy2(backup_asar, tmp_asar)
-            os.replace(tmp_asar, asar_path)
-            print(f"[1/2] 已通过 SHA256 校验并逐字节还原官方原版 app.asar（来源: {backup_asar.name}）。")
+                meta = load_backup_meta(meta_path)
+                backups = meta.get("backups")
+                if isinstance(backups, dict):
+                    entry = backups.get(app_version)
+                    if isinstance(entry, dict) and entry.get("backup_file") == str(backup_asar):
+                        expected_sha = entry.get("sha256")
+            if expected_sha:
+                actual_sha = sha256_file(backup_asar)
+                if actual_sha != expected_sha:
+                    print(f"[错误] 备份文件 SHA256 校验失败，已拒绝覆盖！（期望 {expected_sha}，实际 {actual_sha}）")
+                    return 1
+            atomic_replace_asar(asar_path, src_file=backup_asar)
+            sha_note = "已通过 SHA256 校验并" if expected_sha else ""
+            print(f"[1/2] {sha_note}逐字节还原官方原版 app.asar（来源: {backup_asar.name}）。")
         else:
             print(f"[警告] 当前 app.asar 带有补丁，但未找到对应版本 {app_version} 的备份文件。")
             print("       你可以通过重新运行官方 Antigravity 安装包覆盖安装来恢复。")
@@ -976,7 +1117,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    install_dir = Path(args.install_dir)
+    install_dir = Path(args.install_dir) if args.install_dir else default_install_dir()
     work_dir = Path(args.work_dir)
     asar_path = install_dir / "resources" / "app.asar"
 
@@ -1003,7 +1144,7 @@ def main() -> int:
         choices=["install", "uninstall", "status"],
         help="执行操作: install(安装/更新补丁), uninstall(一键还原原版), status(查看状态)",
     )
-    parser.add_argument("--install-dir", default=str(default_install_dir()), help="Antigravity 安装目录")
+    parser.add_argument("--install-dir", default=None, help="Antigravity 安装目录（留空则自动探测）")
     parser.add_argument("--work-dir", default=str(default_work_dir()), help="补丁工作目录（存放前端与备份）")
     parser.add_argument("--dry-run", action="store_true", help="仅在工作目录生成测试产物，不修改官方安装目录")
     parser.add_argument("--force", action="store_true", help="跳过 Antigravity 运行中检查")
