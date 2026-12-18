@@ -1,5 +1,7 @@
 # Antigravity Desktop 官方多语言启用工具（Windows）
 
+**简体中文** | [English](./README_EN.md)
+
 纯 Python 标准库编写、零第三方依赖、完全开源透明的 **Google Antigravity 桌面端（Windows）** 官方多语言解锁工具。
 
 Antigravity 客户端安装包内原本就打包了完整的官方多语言资源包（`2.42.0+` 内置 30 种语言、`zh-CN.json` 共 7311 条官方翻译，且已内置官方「设置 → 外观 → 语言」选择器），但通过 `enable-i18n` 灰度开关默认隐藏。本工具仅在本地解锁该官方开关，不引入任何第三方翻译或外部网络请求。
