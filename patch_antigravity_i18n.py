@@ -354,10 +354,13 @@ def patch_web_main_js_native_242(main_js: str) -> Tuple[str, Dict[str, str]]:
 
     if len(enclosing_fns) == 1:
         fn_start, close_brace, kind, decl, fn_name = enclosing_fns[0]
+        # CRITICAL: Keep returning a Promise (async / Promise.resolve(!0))!
+        # Antigravity 2.43.0+ calls `.then(...)` directly on the return value of this function;
+        # returning a raw boolean throws `TypeError: fa.then is not a function` and breaks app startup.
         if kind == "async-fn":
-            rep = f"function {fn_name}(){{/* {PATCH_MARKER_NATIVE} */return!0}}"
+            rep = f"async function {fn_name}(){{/* {PATCH_MARKER_NATIVE} */return!0}}"
         else:
-            rep = f"{decl}{fn_name}=()=>(/* {PATCH_MARKER_NATIVE} */!0)"
+            rep = f"{decl}{fn_name}=()=>/* {PATCH_MARKER_NATIVE} */Promise.resolve(!0)"
         main_js = main_js[:fn_start] + rep + main_js[close_brace + 1 :]
         gate1_desc = f"{fn_name} ({kind})"
     else:
@@ -373,7 +376,27 @@ def patch_web_main_js_native_242(main_js: str) -> Tuple[str, Dict[str, str]]:
                 f"无法唯一定位 enable-i18n 启动开关函数（函数匹配数={len(enclosing_fns)}, 内联匹配数={len(m1d)}）。"
             )
 
-    # Gate 2: Strip customFlag:"enable-i18n" inside i18n runtimeGating regardless of property position
+    # Gate 2: Patch reactive experiment watcher (2.43.0+ V6e) so runtime flag polling
+    # does not flip i18n back to false after the initial Promise.resolve(true).
+    # In 2.43.0+: function V6e(a,b,c,d,f){ var g=a.getExperimentEnabledProvider("enable-i18n") ... return ()=>{...} }
+    gate2_watcher_status = "not-present"
+    watcher_pat = re.compile(
+        r'function\s+(?P<fn>[A-Za-z0-9_$]+)\s*\([^)]*\)\s*\{\s*'
+        r'(?:var|let|const)\s+[A-Za-z0-9_$]+\s*=\s*[A-Za-z0-9_$]+\.getExperimentEnabledProvider\(\s*"enable-i18n"\s*\)'
+    )
+    w_matches = list(watcher_pat.finditer(main_js))
+    if len(w_matches) == 1:
+        wm = w_matches[0]
+        w_fn = wm.group("fn")
+        w_open = main_js.index("{", main_js.index(")", wm.start()))
+        w_close = find_matching_delimiter(main_js, w_open, "{", "}")
+        # Keep returning a no-op unsubscribe function `()=>{}` since caller invokes `oa()` on dispose.
+        main_js = main_js[: wm.start()] + f"function {w_fn}(){{return()=>{{}}}}" + main_js[w_close + 1 :]
+        gate2_watcher_status = f"{w_fn} (disabled)"
+    elif len(w_matches) > 1:
+        raise RuntimeError(f"检测到多处 enable-i18n 实验监听函数（数量: {len(w_matches)}）。")
+
+    # Gate 3: Strip customFlag:"enable-i18n" inside i18n runtimeGating regardless of property position
     gate2_status = "not-present"
     i18n_block_pat = re.compile(r'\bi18n\s*:\s*\{[\s\S]{0,600}?customFlag\s*:\s*"enable-i18n"')
     g2_blocks = list(i18n_block_pat.finditer(main_js))
@@ -395,6 +418,7 @@ def patch_web_main_js_native_242(main_js: str) -> Tuple[str, Dict[str, str]]:
     return main_js, {
         "mode": "native-2.42+",
         "i18n_fn": gate1_desc,
+        "watcher": gate2_watcher_status,
         "runtime_gating": gate2_status,
     }
 
@@ -982,8 +1006,8 @@ def cmd_install(args: argparse.Namespace) -> int:
         if info.get("mode") == "native-2.42+":
             print(
                 _t(
-                    f"      Detected native built-in Language Settings UI (2.42+ mode). Unlocked: gate={info['i18n_fn']}, runtimeGating={info['runtime_gating']}",
-                    f"      检测到官方内置语言设置界面（2.42+ 原生模式）！仅解锁开关: gate={info['i18n_fn']}, runtimeGating={info['runtime_gating']}",
+                    f"      Detected native built-in Language Settings UI (2.42+ mode). Unlocked: gate={info['i18n_fn']}, watcher={info.get('watcher', 'not-present')}, runtimeGating={info['runtime_gating']}",
+                    f"      检测到官方内置语言设置界面（2.42+ 原生模式）！仅解锁开关: gate={info['i18n_fn']}, watcher={info.get('watcher', 'not-present')}, runtimeGating={info['runtime_gating']}",
                 )
             )
         else:
